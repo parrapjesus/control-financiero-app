@@ -42,9 +42,8 @@ Usa `curl`, `python3` o `Invoke-RestMethod` según el entorno disponible (sin in
    - Procedimiento para `ajustarCuenta(metodo, delta)`:
      1. `GET /ingresos?select=id,monto,metodo`
      2. Busca filas donde `metodo` coincida exactamente ignorando mayúsculas/minúsculas. Si no hay ninguna, no hagas nada (es crédito o método sin cuenta).
-     3. Si hay más de una fila para el mismo banco/billetera, toma la de mayor `monto`.
-     4. Calcula `nuevo_monto = round(monto_actual + delta, 2)` (`delta` negativo si sale dinero, positivo si entra).
-     5. Ejecuta `PATCH /ingresos?id=eq.<id>` con `{ "monto": nuevo_monto }`.
+     3. Ordena las filas coincidentes de mayor a menor `monto`. Si `delta > 0`, suma a la principal (`PATCH /ingresos?id=eq.<id>`).
+     4. Si `delta < 0`, descuenta sin bajar nunca de **`0`** (`nuevo_monto = max(0, round(monto_actual + delta, 2))`), repartiendo en otras filas del mismo método si hubiera más de una. **Nunca envíes `monto < 0`**, porque Supabase tiene `CHECK (monto >= 0)`.
 4. **Registro obligatorio en `historial`:** Cada alta o pago debe insertar una fila en `POST /historial` con:
    ```json
    {
@@ -75,34 +74,34 @@ Usa `curl`, `python3` o `Invoke-RestMethod` según el entorno disponible (sin in
   4. Ejecutar `ajustarCuenta(metodo, -monto)`.
   5. `POST /historial` con `categoria: "Servicio Pagado"`.
 
-### 3. Compras en Cuotas y Préstamos (`deudas`)
-- **Aplica a:** Compras con tarjeta en **2 o más cuotas** (`tipo: "tarjeta"`) o préstamos (`tipo: "prestamo"`). Si es tarjeta en 1 pago, va a `gastos_diarios` con método `TDC`.
+### 3. Compras en Cuotas, Mercado Crédito y Préstamos (`deudas`)
+- **Aplica a:** Compras en **2 o más cuotas** con tarjeta (`tipo: "tarjeta"`), compras con **Mercado Crédito** (`tipo: "mercado_credito"` o respaldo `tipo: "prestamo"` con `metodo: "Mercado Crédito"`), o préstamos (`tipo: "prestamo"`). Si es tarjeta en 1 pago, va a `gastos_diarios` con método `TDC`.
 - **Alta nueva:**
   1. Calcula `monto_total = cuotas_totales * monto_cuota` (o `monto_cuota = monto_total / cuotas_totales` si dio el total).
-  2. `POST /deudas` con `{ "tipo": "tarjeta" | "prestamo", "nombre": "...", "monto_total": <num>, "cuotas_totales": <int>, "cuotas_pagadas": <int_default_0>, "monto_cuota": <num>, "fecha_inicio": "YYYY-MM-DD", "metodo": "..." }`.
+  2. `POST /deudas` con `{ "tipo": "tarjeta" | "mercado_credito" | "prestamo", "nombre": "...", "monto_total": <num>, "cuotas_totales": <int>, "cuotas_pagadas": <int_default_0>, "monto_cuota": <num>, "fecha_inicio": "YYYY-MM-DD", "metodo": "..." }`. Si `tipo: "mercado_credito"` devuelve error de constraint en Supabase, reintenta con `tipo: "prestamo"` y `metodo: "Mercado Crédito"`.
   3. Si es préstamo nuevo o ya pagó una cuota inicial según indique el usuario, registra en `historial` (`"Nuevo Prestamo"` o `"Compra Tarjeta"`).
 - **Pago de cuota existente:**
-  1. `GET /deudas?select=*` y localiza el registro por `nombre` (y `tipo`).
+  1. `GET /deudas?select=*` y localiza el registro por `nombre` (y `tipo` / `metodo`).
   2. Verifica que `cuotas_pagadas < cuotas_totales` y actualiza `PATCH /deudas?id=eq.<id>` con `{ "cuotas_pagadas": cuotas_pagadas + 1 }`.
   3. Descuenta el importe abonado del banco con que se pagó usando `ajustarCuenta(banco_debito, -monto_abonado)`.
-  4. `POST /historial` con `categoria: "Cuota tarjeta"` o `"Cuota prestamo"` y `descripcion: "Pago cuota X/Y de <nombre>"`.
+  4. `POST /historial` con `categoria: "Cuota tarjeta"`, `"Cuota Mercado Crédito"` o `"Cuota prestamo"` y `descripcion: "Pago cuota X/Y de <nombre>"`.
 
 ### 4. Ingresos y Traspasos (`ingresos`)
-- **Ingreso nuevo:**
-  1. `POST /ingresos` con `{ "descripcion": "...", "monto": <num>, "metodo": "...", "fecha": "YYYY-MM-DD" }`.
+- **Ingreso nuevo (consolidado por cuenta):**
+  1. Consulta `GET /ingresos?select=id,monto,metodo`. Si ya existe una fila para ese banco/billetera (`metodo`), actualiza esa misma fila con `PATCH /ingresos?id=eq.<id>` sumando `monto_actual + monto` y la `fecha` nueva. Si no existe cuenta para ese método, haz `POST /ingresos` con `{ "descripcion": "...", "monto": <num>, "metodo": "...", "fecha": "YYYY-MM-DD" }`.
   2. `POST /historial` con `categoria: "Ingreso"`.
 - **Traspaso entre cuentas:**
-  1. Resta `monto` en la cuenta origen (`ajustarCuenta(origen, -monto)` o piso en `0`).
+  1. Resta `monto` en la cuenta origen (`ajustarCuenta(origen, -monto)` con piso en `0`).
   2. Suma `monto` en la cuenta destino (`ajustarCuenta(destino, +monto)`, o crea fila en `ingresos` si no existía).
   3. `POST /historial` con `categoria: "Traspaso"`, `descripcion: "Traspaso: <origen> ➔ <destino>"`, `metodo: "<origen> ➔ <destino>"`.
 
 ### 5. Inversiones (`inversiones`)
-- **Alta:** `POST /inversiones` con `{ "nombre": "...", "tipo": "Renta Fija|...", "plataforma": "...", "monto_invertido": <num>, "valor_actual": <num>, "moneda": "ARS|USD", "rendimiento_pct": <num>, "fecha": "YYYY-MM-DD", "notas": "..." }`.
+- **Alta:** `POST /inversiones` con `{ "nombre": "...", "tipo": "Renta Fija|...", "plataforma": "...", "monto_invertido": <num>, "valor_actual": <num>, "moneda": "ARS|USD", "rendimiento_pct": <num>, "fecha": "YYYY-MM-DD", "notas": "..." }`. (Opcional: si la tabla no existe en Supabase, informa al usuario).
 
 ### 6. Consultas de estado y saldos
-- Cuando el usuario pida consultar saldos, servicios pendientes, cuotas restantes o gastos recientes, realiza únicamente peticiones `GET` a `ingresos`, `gastos_diarios`, `gastos_fijos`, `deudas`, `inversiones` y `historial`, y presenta un resumen claro sin modificar datos.
+- Cuando el usuario pida consultar saldos, servicios pendientes, cuotas restantes o gastos recientes, realiza únicamente peticiones `GET` a `ingresos`, `gastos_diarios`, `gastos_fijos`, `deudas` y `historial` (y `inversiones` solo si existe), y presenta un resumen claro sin modificar datos.
 
 ## Relación con Google Sheets y Confirmación
 
-- **No escribas en Google Sheets** desde este skill: Supabase es la fuente principal y la planilla `finanzas_personales` se sincroniza desde Supabase mediante `Sincronizador_Supabase.js`.
-- Tras completar una operación exitosa en Supabase, confirma de forma breve y precisa: **tabla modificada**, **concepto**, **monto**, **método de pago**, **fecha** y si se actualizó el saldo de alguna cuenta.
+- **No escribas en Google Sheets** desde este skill: Supabase es la fuente principal; la app web lee Supabase directamente y también importa novedades de `finanzas_personales`.
+- Tras completar una operación exitosa en Supabase, confirma de forma breve y precisa: **tabla modificada**, **concepto**, **monto**, **método de pago**, **fecha** y cómo quedó el saldo de la cuenta afectada.
